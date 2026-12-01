@@ -107,6 +107,7 @@
 <script>
     const socket = io();
     const peers = {};
+    const pendingCandidates = {}; // offer 도착 전 먼저 온 ICE 후보 임시 저장
     let currentZoomSid = null;
     let localStream = null;
     let videoTrack = null;
@@ -144,6 +145,7 @@
 
     socket.on("student-disconnected", ({ sid }) => {
         if (peers[sid]) { peers[sid].close(); delete peers[sid]; }
+        delete pendingCandidates[sid];
         const el = document.getElementById(`box-${sid}`);
         if (el) el.remove();
         if (currentZoomSid === sid) closeModal();
@@ -158,7 +160,11 @@
         };
         pc.ontrack = e => {
             const vid = document.getElementById(`vid-${sid}`);
-            if (vid) vid.srcObject = e.streams[0];
+            if (vid) {
+                // streams[0]이 없으면 track으로 직접 MediaStream 생성 (까만 화면 방지)
+                vid.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
+                vid.play().catch(() => {});
+            }
         };
         return pc;
     }
@@ -196,6 +202,111 @@
         document.getElementById("modal").style.display = "none";
         document.getElementById("modal-video").srcObject = null;
     }
+
+    // --- [학생 로직] ---
+    async function startStudent() {
+        const room = document.getElementById("room-code").value.trim();
+        const name = document.getElementById("student-name").value.trim();
+        if (room.length !== 4 || !name) {
+            alert("4자리 접속 코드와 이름을 정확히 입력해주세요.");
+            return;
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            alert("현재 모바일 브라우저에서는 웹 화면 공유를 지원하지 않습니다. PC 또는 크롬북 Chrome에서 접속해 주세요.");
+            return;
+        }
+
+        try {
+            localStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+            videoTrack = localStream.getVideoTracks()[0];
+            await videoTrack.applyConstraints(QUALITY_LOW);
+            videoTrack.onended = () => location.reload();
+
+            socket.emit("join_student", { room: room, name: name });
+        } catch (err) {
+            alert("화면 공유 오류 (" + err.name + "): " + err.message);
+        }
+    }
+
+    socket.on("join-error", ({ message }) => {
+        alert(message);
+        if (localStream) localStream.getTracks().forEach(t => t.stop());
+    });
+
+    socket.on("join-success", ({ room }) => {
+        const name = document.getElementById("student-name").value.trim();
+        document.getElementById("lobby").style.display = "none";
+        document.getElementById("student-view").style.display = "flex";
+        document.getElementById("student-info").innerText = `[방 ${room}] ${name}`;
+    });
+
+    socket.on("room-closed", () => {
+        alert("선생님이 수업을 종료했습니다.");
+        location.reload();
+    });
+
+    socket.on("quality-command", async ({ quality }) => {
+        if (!videoTrack) return;
+        await videoTrack.applyConstraints(quality === "high" ? QUALITY_HIGH : QUALITY_LOW);
+    });
+
+    // --- [공통 시그널링] ---
+    let studentPC = null;
+    let studentCandidates = [];
+
+    socket.on("signal", async ({ sender, signal }) => {
+        // 1. 교사인 경우
+        if (peers[sender]) {
+            const pc = peers[sender];
+            if (signal.sdp) {
+                await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                if (pendingCandidates[sender]) {
+                    for (const c of pendingCandidates[sender]) {
+                        await pc.addIceCandidate(new RTCIceCandidate(c));
+                    }
+                    delete pendingCandidates[sender];
+                }
+            } else if (signal.candidate) {
+                if (pc.remoteDescription) {
+                    await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+                } else {
+                    pendingCandidates[sender] = pendingCandidates[sender] || [];
+                    pendingCandidates[sender].push(signal.candidate);
+                }
+            }
+            return;
+        }
+
+        // 2. 학생인 경우
+        if (!studentPC) {
+            studentPC = new RTCPeerConnection(rtcConfig);
+            // localStream을 함께 전달해야 교사 쪽 streams[0]이 정상 생성됨
+            studentPC.addTrack(videoTrack, localStream);
+            studentPC.onicecandidate = e => {
+                if (e.candidate) socket.emit("signal", { target: sender, signal: { candidate: e.candidate } });
+            };
+        }
+
+        if (signal.sdp) {
+            await studentPC.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+            for (const c of studentCandidates) {
+                await studentPC.addIceCandidate(new RTCIceCandidate(c));
+            }
+            studentCandidates = [];
+
+            const answer = await studentPC.createAnswer();
+            await studentPC.setLocalDescription(answer);
+            socket.emit("signal", { target: sender, signal: { sdp: studentPC.localDescription } });
+        } else if (signal.candidate) {
+            if (studentPC.remoteDescription) {
+                await studentPC.addIceCandidate(new RTCIceCandidate(signal.candidate));
+            } else {
+                studentCandidates.push(signal.candidate);
+            }
+        }
+    });
+</script>
 
 // --- [학생 로직] ---
     async function startStudent() {
