@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>클래스 미러링 - 실시간 화면 공유</title>
+    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+    <style>
+        * { box-sizing: border-box; font-family: 'Malgun Gothic', sans-serif; }
+        body { margin: 0; background: #f4f6f9; color: #333; }
+        
+        /* 1. 초기 로비 화면 */
+        #lobby {
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            height: 100vh; padding: 20px;
+        }
+        .card-container { display: flex; gap: 20px; flex-wrap: wrap; justify-content: center; max-width: 800px; width: 100%; }
+        .role-card {
+            background: white; padding: 30px; border-radius: 16px; box-shadow: 0 6px 20px rgba(0,0,0,0.08);
+            flex: 1; min-width: 280px; text-align: center;
+        }
+        .role-card h2 { margin-top: 0; }
+        input { width: 100%; padding: 14px; margin: 8px 0; font-size: 16px; border: 1px solid #ddd; border-radius: 8px; text-align: center; }
+        .btn { width: 100%; padding: 15px; font-size: 17px; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; margin-top: 10px; }
+        .btn-teacher { background: #2ecc71; color: white; }
+        .btn-student { background: #3498db; color: white; }
+
+        /* 2. 교사 모니터링 화면 */
+        #teacher-view { display: none; background: #1e1e1e; min-height: 100vh; color: white; }
+        header { background: #2d2d2d; padding: 15px 25px; display: flex; justify-content: space-between; align-items: center; }
+        .code-badge { background: #2ecc71; color: #111; padding: 6px 16px; border-radius: 20px; font-size: 22px; font-weight: 900; letter-spacing: 2px; }
+        #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 15px; padding: 20px; }
+        .student-box { background: #2c2c2c; border-radius: 10px; overflow: hidden; border: 2px solid #444; cursor: pointer; }
+        .student-box:hover { border-color: #2ecc71; }
+        .student-box video { width: 100%; height: 150px; object-fit: contain; background: black; display: block; }
+        .student-label { padding: 10px; text-align: center; font-weight: bold; }
+
+        /* 3. 학생 대기/공유중 화면 */
+        #student-view { display: none; flex-direction: column; align-items: center; justify-content: center; height: 100vh; text-align: center; padding: 20px; }
+        .status-box { background: white; padding: 40px; border-radius: 16px; box-shadow: 0 6px 20px rgba(0,0,0,0.08); max-width: 400px; width: 100%; }
+
+        /* 확대 모달 */
+        #modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.92); z-index: 1000; flex-direction: column; align-items: center; justify-content: center; }
+        #modal video { width: 92%; height: 82%; object-fit: contain; border: 2px solid #2ecc71; }
+        #modal-top { width: 92%; display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+        .btn-close { background: #e74c3c; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-size: 16px; cursor: pointer; }
+    </style>
+</head>
+<body>
+
+<!-- 1. 로비 (처음 접속 시) -->
+<div id="lobby">
+    <h1 style="margin-bottom: 30px;">🖥️ 실시간 수업 화면 공유</h1>
+    <div class="card-container">
+        <!-- 학생용 카드 -->
+        <div class="role-card">
+            <h2>🎒 학생 입장</h2>
+            <p style="color:#666; font-size:14px;">선생님이 알려주신 4자리 코드를 입력하세요.</p>
+            <input type="tel" id="room-code" maxlength="4" placeholder="접속 코드 4자리 (예: 1234)">
+            <input type="text" id="student-name" placeholder="번호 및 이름 (예: 5번 김민수)">
+            <button class="btn btn-student" onclick="startStudent()">화면 공유 시작</button>
+        </div>
+
+        <!-- 교사용 카드 -->
+        <div class="role-card">
+            <h2>🧑‍🏫 선생님 시작</h2>
+            <p style="color:#666; font-size:14px;">새로운 수업 방을 열고 접속 코드를 발급받습니다.</p>
+            <div style="height: 104px; display: flex; align-items: center; justify-content: center; color: #888; font-size: 14px;">
+                별도 로그인 없이 바로 시작할 수 있습니다.
+            </div>
+            <button class="btn btn-teacher" onclick="startTeacher()">새 수업 만들기</button>
+        </div>
+    </div>
+</div>
+
+<!-- 2. 교사용 화면 -->
+<div id="teacher-view">
+    <header>
+        <div style="font-size: 18px; font-weight: bold;">학생 접속 코드: <span id="display-code" class="code-badge">----</span></div>
+        <div id="student-count" style="color: #aaa;">접속 학생: 0명</div>
+    </header>
+    <div id="grid"></div>
+</div>
+
+<!-- 3. 학생용 화면 -->
+<div id="student-view">
+    <div class="status-box">
+        <h2 style="color: #2ecc71;">🟢 화면 공유 중</h2>
+        <p id="student-info" style="font-size: 18px; font-weight: bold;"></p>
+        <p style="color: #666; font-size: 14px; line-height: 1.6;">
+            선생님 화면에 내 태블릿 화면이 보이고 있습니다.<br>
+            이제 홈 버튼을 눌러 수업 앱을 실행하세요.<br>
+            (크롬 창을 완전히 닫으면 공유가 종료됩니다)
+        </p>
+    </div>
+</div>
+
+<!-- 확대 모달 -->
+<div id="modal">
+    <div id="modal-top">
+        <h3 id="modal-title" style="margin:0;">확대 보기</h3>
+        <button class="btn-close" onclick="closeModal()">닫기 (전체 보기)</button>
+    </div>
+    <video id="modal-video" autoplay playsinline></video>
+</div>
+
+<script>
+    const socket = io();
+    const peers = {};
+    let currentZoomSid = null;
+    let localStream = null;
+    let videoTrack = null;
+
+    const rtcConfig = {
+        iceServers: [
+            { urls: "stun:stun.l.google.com:19302" },
+            { urls: "stun:stun1.l.google.com:19302" }
+        ]
+    };
+
+    const QUALITY_LOW = { width: { max: 360 }, height: { max: 240 }, frameRate: { max: 3 } };
+    const QUALITY_HIGH = { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 24 } };
+
+    // --- [교사 로직] ---
+    function startTeacher() {
+        socket.emit("create_room");
+    }
+
+    socket.on("room-created", ({ room }) => {
+        document.getElementById("lobby").style.display = "none";
+        document.getElementById("teacher-view").style.display = "block";
+        document.getElementById("display-code").innerText = room;
+    });
+
+    socket.on("student-joined", async ({ sid, name }) => {
+        addStudentCard(sid, name);
+        updateCount();
+        const pc = createTeacherPC(sid);
+        pc.addTransceiver("video", { direction: "recvonly" });
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit("signal", { target: sid, signal: { sdp: pc.localDescription } });
+    });
+
+    socket.on("student-disconnected", ({ sid }) => {
+        if (peers[sid]) { peers[sid].close(); delete peers[sid]; }
+        const el = document.getElementById(`box-${sid}`);
+        if (el) el.remove();
+        if (currentZoomSid === sid) closeModal();
+        updateCount();
+    });
+
+    function createTeacherPC(sid) {
+        const pc = new RTCPeerConnection(rtcConfig);
+        peers[sid] = pc;
+        pc.onicecandidate = e => {
+            if (e.candidate) socket.emit("signal", { target: sid, signal: { candidate: e.candidate } });
+        };
+        pc.ontrack = e => {
+            const vid = document.getElementById(`vid-${sid}`);
+            if (vid) vid.srcObject = e.streams[0];
+        };
+        return pc;
+    }
+
+    function addStudentCard(sid, name) {
+        const grid = document.getElementById("grid");
+        const box = document.createElement("div");
+        box.className = "student-box";
+        box.id = `box-${sid}`;
+        box.innerHTML = `<video id="vid-${sid}" autoplay playsinline muted></video><div class="student-label">${name}</div>`;
+        box.onclick = () => openModal(sid, name);
+        grid.appendChild(box);
+    }
+
+    function updateCount() {
+        const count = document.getElementById("grid").children.length;
+        document.getElementById("student-count").innerText = `접속 학생: ${count}명`;
+    }
+
+    function openModal(sid, name) {
+        const vid = document.getElementById(`vid-${sid}`);
+        if (!vid || !vid.srcObject) return;
+        currentZoomSid = sid;
+        document.getElementById("modal-title").innerText = `🔍 ${name} (고화질 보기)`;
+        document.getElementById("modal-video").srcObject = vid.srcObject;
+        document.getElementById("modal").style.display = "flex";
+        socket.emit("change_quality", { target: sid, quality: "high" });
+    }
+
+    function closeModal() {
+        if (currentZoomSid) {
+            socket.emit("change_quality", { target: currentZoomSid, quality: "low" });
+            currentZoomSid = null;
+        }
+        document.getElementById("modal").style.display = "none";
+        document.getElementById("modal-video").srcObject = null;
+    }
+
+    // --- [학생 로직] ---
+    async function startStudent() {
+        const room = document.getElementById("room-code").value.trim();
+        const name = document.getElementById("student-name").value.trim();
+        if (room.length !== 4 || !name) {
+            alert("4자리 접속 코드와 이름을 정확히 입력해주세요.");
+            return;
+        }
+
+        try {
+            localStream = await navigator.mediaDevices.getDisplayMedia({ video: QUALITY_LOW, audio: false });
+            videoTrack = localStream.getVideoTracks()[0];
+            videoTrack.onended = () => location.reload();
+
+            socket.emit("join_student", { room: room, name: name });
+        } catch (err) {
+            alert("화면 공유 권한이 거부되었거나 지원하지 않는 기기입니다.");
+        }
+    }
+
+    socket.on("join-error", ({ message }) => {
+        alert(message);
+        if (localStream) localStream.getTracks().forEach(t => t.stop());
+    });
+
+    socket.on("join-success", ({ room }) => {
+        const name = document.getElementById("student-name").value.trim();
+        document.getElementById("lobby").style.display = "none";
+        document.getElementById("student-view").style.display = "flex";
+        document.getElementById("student-info").innerText = `[방 ${room}] ${name}`;
+    });
+
+    socket.on("room-closed", () => {
+        alert("선생님이 수업을 종료했습니다.");
+        location.reload();
+    });
+
+    socket.on("quality-command", async ({ quality }) => {
+        if (!videoTrack) return;
+        await videoTrack.applyConstraints(quality === "high" ? QUALITY_HIGH : QUALITY_LOW);
+    });
+
+    // --- [공통 시그널링] ---
+    let studentPC = null;
+    socket.on("signal", async ({ sender, signal }) => {
+        // 교사인 경우
+        if (peers[sender]) {
+            const pc = peers[sender];
+            if (signal.sdp) await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+            else if (signal.candidate) await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+            return;
+        }
+
+        // 학생인 경우
+        if (!studentPC) {
+            studentPC = new RTCPeerConnection(rtcConfig);
+            studentPC.addTrack(videoTrack);
+            studentPC.onicecandidate = e => {
+                if (e.candidate) socket.emit("signal", { target: sender, signal: { candidate: e.candidate } });
+            };
+        }
+
+        if (signal.sdp) {
+            await studentPC.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+            const answer = await studentPC.createAnswer();
+            await studentPC.setLocalDescription(answer);
+            socket.emit("signal", { target: sender, signal: { sdp: studentPC.localDescription } });
+        } else if (signal.candidate) {
+            await studentPC.addIceCandidate(new RTCIceCandidate(signal.candidate));
+        }
+    });
+</script>
+</body>
+</html>
