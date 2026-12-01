@@ -197,7 +197,7 @@
         document.getElementById("modal-video").srcObject = null;
     }
 
-    // --- [학생 로직] ---
+// --- [학생 로직] ---
     async function startStudent() {
         const room = document.getElementById("room-code").value.trim();
         const name = document.getElementById("student-name").value.trim();
@@ -207,13 +207,15 @@
         }
 
         try {
-            localStream = await navigator.mediaDevices.getDisplayMedia({ video: QUALITY_LOW, audio: false });
+            // 안드로이드 Chrome 호환성을 위해 초기 호출은 단순 옵션으로 요청
+            localStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
             videoTrack = localStream.getVideoTracks()[0];
+            await videoTrack.applyConstraints(QUALITY_LOW);
             videoTrack.onended = () => location.reload();
 
             socket.emit("join_student", { room: room, name: name });
         } catch (err) {
-            alert("화면 공유 권한이 거부되었거나 지원하지 않는 기기입니다.");
+            alert("화면 공유 오류 (" + err.name + "): " + err.message);
         }
     }
 
